@@ -172,13 +172,16 @@ export async function cleanupOldRecords(
   retentionDays: number,
 ): Promise<void> {
   const cutoff = now - retentionDays * DAY_MS;
+  const boundaryHour = Math.floor(cutoff / HOUR_MS) * HOUR_MS;
   const updatesCutoff = now - 7 * DAY_MS;
 
   await db.batch([
     db.prepare('DELETE FROM checks WHERE checked_at < ?').bind(cutoff),
-    db.prepare('DELETE FROM hourly_stats WHERE hour_start < ?').bind(cutoff),
+    db.prepare('DELETE FROM hourly_stats WHERE hour_start < ?').bind(boundaryHour),
     db
-      .prepare("DELETE FROM incidents WHERE status = 'resolved' AND started_at < ?")
+      .prepare(
+        "DELETE FROM incidents WHERE status = 'resolved' AND recovered_at IS NOT NULL AND recovered_at < ?",
+      )
       .bind(cutoff),
     db
       .prepare("DELETE FROM notification_queue WHERE status = 'sent' AND created_at < ?")

@@ -5,8 +5,14 @@ import {
   handleStatusCommand,
   handleUptimeCommand,
 } from './commands';
-import { computeNextRetryDelayMs, sendTelegramMessage } from './notifications';
+import {
+  computeNextRetryDelayMs,
+  PERMANENT_RECHECK_DELAY_MS,
+  sendOwnerTelegramMessage,
+} from './notifications';
 import type { Env, TelegramUpdate, TelegramUpdateRow } from './types';
+
+const COMMAND_LOCK_TTL_MS = 30_000;
 
 function timingSafeEqual(a: string, b: string): boolean {
   const encoder = new TextEncoder();
@@ -28,44 +34,64 @@ function extractCommand(text: string): string | null {
   return cmd || null;
 }
 
+async function computeReplyHtml(env: Env, command: string | null, now: number): Promise<string> {
+  switch (command) {
+    case '/status':
+      return handleStatusCommand(env, now);
+    case '/uptime':
+      return handleUptimeCommand(env, now);
+    case '/history':
+      return handleHistoryCommand(env, now);
+    case '/help':
+    case '/start':
+      return handleHelpCommand(env);
+    default:
+      return 'Неизвестная команда. Используйте /help для списка доступных команд.';
+  }
+}
+
 async function deliverCommandReply(
   env: Env,
   updateId: number,
-  chatId: string,
+  lockOwner: string,
   replyHtml: string,
   attempts: number,
   now: number,
   fetchImpl: FetchLike,
 ): Promise<boolean> {
-  const res = await sendTelegramMessage(env.TELEGRAM_BOT_TOKEN, chatId, replyHtml, fetchImpl);
+  const res = await sendOwnerTelegramMessage(env, replyHtml, fetchImpl);
   if (res.outcome === 'sent') {
     await env.DB.prepare(
       `UPDATE telegram_updates
-       SET status = 'done', last_error = NULL, next_retry_at = NULL
-       WHERE update_id = ?`,
+       SET status = 'done',
+           last_error = NULL,
+           next_retry_at = NULL,
+           lock_owner = NULL,
+           lock_expires_at = NULL
+       WHERE update_id = ? AND lock_owner = ?`,
     )
-      .bind(updateId)
+      .bind(updateId, lockOwner)
       .run();
     return true;
   }
 
   const nextAttempts = attempts + 1;
+  const nextStatus = res.isPermanent ? 'permanent_error' : 'failed';
   const nextRetryAt = res.isPermanent
-    ? null
+    ? now + PERMANENT_RECHECK_DELAY_MS
     : now + computeNextRetryDelayMs(nextAttempts, res.retryAfterSeconds);
 
   await env.DB.prepare(
     `UPDATE telegram_updates
-     SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?
-     WHERE update_id = ?`,
+     SET status = ?,
+         attempts = ?,
+         next_retry_at = ?,
+         last_error = ?,
+         lock_owner = NULL,
+         lock_expires_at = NULL
+     WHERE update_id = ? AND lock_owner = ?`,
   )
-    .bind(
-      res.isPermanent ? 'done' : 'failed',
-      nextAttempts,
-      nextRetryAt,
-      res.errorDetail,
-      updateId,
-    )
+    .bind(nextStatus, nextAttempts, nextRetryAt, res.errorDetail, updateId, lockOwner)
     .run();
 
   return false;
@@ -79,22 +105,53 @@ export async function retryPendingTelegramReplies(
   const now = nowMs();
   const { results } = await env.DB.prepare(
     `SELECT * FROM telegram_updates
-     WHERE status = 'failed' AND next_retry_at IS NOT NULL AND next_retry_at <= ?
-       AND chat_id IS NOT NULL AND reply_html IS NOT NULL
+     WHERE (
+       (status IN ('failed', 'permanent_error') AND (next_retry_at IS NULL OR next_retry_at <= ?))
+       OR (status = 'processing' AND lock_expires_at IS NOT NULL AND lock_expires_at < ?)
+     )
      ORDER BY received_at ASC
      LIMIT 5`,
   )
-    .bind(now)
+    .bind(now, now)
     .all<TelegramUpdateRow>();
 
   let delivered = 0;
   for (const row of results) {
-    if (row.chat_id === null || row.reply_html === null) continue;
+    const attemptNow = nowMs();
+    const lockOwner = crypto.randomUUID();
+    const lockExpiresAt = attemptNow + COMMAND_LOCK_TTL_MS;
+
+    const claim = await env.DB.prepare(
+      `UPDATE telegram_updates
+       SET status = 'processing',
+           lock_owner = ?,
+           lock_expires_at = ?
+       WHERE update_id = ?
+         AND status != 'done'
+         AND (lock_expires_at IS NULL OR lock_expires_at < ?)`,
+    )
+      .bind(lockOwner, lockExpiresAt, row.update_id, attemptNow)
+      .run();
+
+    if ((claim.meta.changes ?? 0) !== 1) {
+      continue;
+    }
+
+    let replyHtml = row.reply_html;
+    if (!replyHtml) {
+      replyHtml = await computeReplyHtml(env, row.command, attemptNow);
+      await env.DB.prepare(
+        'UPDATE telegram_updates SET reply_html = ? WHERE update_id = ? AND lock_owner = ?',
+      )
+        .bind(replyHtml, row.update_id, lockOwner)
+        .run();
+    }
+
     const ok = await deliverCommandReply(
       env,
       row.update_id,
-      String(row.chat_id),
-      row.reply_html,
+      lockOwner,
+      replyHtml,
       row.attempts,
       nowMs(),
       fetchImpl,
@@ -135,60 +192,16 @@ export async function handleTelegramWebhook(
     return new Response('OK', { status: 200 });
   }
 
-  const now = nowMs();
+  // F11: Strict personal authorization before any DB write or command processing
   const allowedUserId = Number(env.ALLOWED_TELEGRAM_USER_ID);
-  const isPrivate = msg.chat.type === 'private';
   const isAllowedOwner =
     Number.isFinite(allowedUserId) &&
-    isPrivate &&
+    msg.chat.type === 'private' &&
     msg.from?.id === allowedUserId &&
     msg.chat.id === allowedUserId;
 
-  // F06: Check authorization BEFORE processing any command
   if (!isAllowedOwner) {
-    if (isPrivate) {
-      const insertAlien = await env.DB.prepare(
-        `INSERT OR IGNORE INTO telegram_updates (update_id, received_at, status, chat_id, command)
-         VALUES (?, ?, 'processing', ?, 'unauthorized')`,
-      )
-        .bind(update.update_id, now, msg.chat.id)
-        .run();
-
-      if ((insertAlien.meta.changes ?? 0) === 1) {
-        await deliverCommandReply(
-          env,
-          update.update_id,
-          String(msg.chat.id),
-          'Пожалуйста уходи, ты мне не нравишься.',
-          0,
-          now,
-          fetchImpl,
-        );
-      }
-    }
     return new Response('OK', { status: 200 });
-  }
-
-  const existing = await env.DB.prepare('SELECT * FROM telegram_updates WHERE update_id = ?')
-    .bind(update.update_id)
-    .first<TelegramUpdateRow>();
-
-  if (existing) {
-    if (existing.status === 'done') {
-      return new Response('OK', { status: 200 });
-    }
-    if (existing.status === 'failed' && existing.reply_html && existing.chat_id !== null) {
-      await deliverCommandReply(
-        env,
-        existing.update_id,
-        String(existing.chat_id),
-        existing.reply_html,
-        existing.attempts,
-        now,
-        fetchImpl,
-      );
-      return new Response('OK', { status: 200 });
-    }
   }
 
   const command = msg.text ? extractCommand(msg.text) : null;
@@ -196,43 +209,76 @@ export async function handleTelegramWebhook(
     return new Response('OK', { status: 200 });
   }
 
-  let replyHtml: string;
-  switch (command) {
-    case '/status':
-      replyHtml = await handleStatusCommand(env, now);
-      break;
-    case '/uptime':
-      replyHtml = await handleUptimeCommand(env, now);
-      break;
-    case '/history':
-      replyHtml = await handleHistoryCommand(env, now);
-      break;
-    case '/help':
-    case '/start':
-      replyHtml = handleHelpCommand(env);
-      break;
-    default:
-      replyHtml = 'Неизвестная команда. Используйте /help для списка доступных команд.';
-      break;
-  }
+  const now = nowMs();
+  const lockOwner = crypto.randomUUID();
+  const lockExpiresAt = now + COMMAND_LOCK_TTL_MS;
 
-  await env.DB.prepare(
+  // F13: Atomic capture of incoming update_id with lock_owner and lock_expires_at
+  const insertRes = await env.DB.prepare(
     `INSERT OR IGNORE INTO telegram_updates
-     (update_id, received_at, status, chat_id, command, reply_html, attempts)
-     VALUES (?, ?, 'processing', ?, ?, ?, 0)`,
+     (update_id, received_at, status, chat_id, command, lock_owner, lock_expires_at, attempts)
+     VALUES (?, ?, 'processing', ?, ?, ?, ?, 0)`,
   )
-    .bind(update.update_id, now, allowedUserId, command, replyHtml)
+    .bind(update.update_id, now, allowedUserId, command, lockOwner, lockExpiresAt)
     .run();
 
-  await deliverCommandReply(
-    env,
-    update.update_id,
-    String(allowedUserId),
-    replyHtml,
-    0,
-    now,
-    fetchImpl,
-  );
+  if ((insertRes.meta.changes ?? 0) !== 1) {
+    const takeoverRes = await env.DB.prepare(
+      `UPDATE telegram_updates
+       SET status = 'processing',
+           lock_owner = ?,
+           lock_expires_at = ?
+       WHERE update_id = ?
+         AND status != 'done'
+         AND (lock_expires_at IS NULL OR lock_expires_at < ?)`,
+    )
+      .bind(lockOwner, lockExpiresAt, update.update_id, now)
+      .run();
+
+    if ((takeoverRes.meta.changes ?? 0) !== 1) {
+      return new Response('OK', { status: 200 });
+    }
+  }
+
+  try {
+    const row = await env.DB.prepare(
+      'SELECT * FROM telegram_updates WHERE update_id = ? AND lock_owner = ?',
+    )
+      .bind(update.update_id, lockOwner)
+      .first<TelegramUpdateRow>();
+
+    if (!row) {
+      return new Response('OK', { status: 200 });
+    }
+
+    let replyHtml = row.reply_html;
+    if (!replyHtml) {
+      replyHtml = await computeReplyHtml(env, command, now);
+      await env.DB.prepare(
+        'UPDATE telegram_updates SET reply_html = ? WHERE update_id = ? AND lock_owner = ?',
+      )
+        .bind(replyHtml, update.update_id, lockOwner)
+        .run();
+    }
+
+    await deliverCommandReply(
+      env,
+      update.update_id,
+      lockOwner,
+      replyHtml,
+      row.attempts,
+      nowMs(),
+      fetchImpl,
+    );
+  } finally {
+    await env.DB.prepare(
+      `UPDATE telegram_updates
+       SET lock_owner = NULL, lock_expires_at = NULL
+       WHERE update_id = ? AND lock_owner = ? AND status = 'processing'`,
+    )
+      .bind(update.update_id, lockOwner)
+      .run();
+  }
 
   return new Response('OK', { status: 200 });
 }

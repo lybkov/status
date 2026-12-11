@@ -4,6 +4,7 @@ import type { Env, NotificationQueueRow } from './types';
 
 const SENDING_LEASE_MS = 30_000;
 const MAX_RETRY_DELAY_MS = 30 * 60_000;
+export const PERMANENT_RECHECK_DELAY_MS = 6 * 3_600_000;
 
 export function buildOutageMessage(
   host: string,
@@ -62,7 +63,24 @@ export async function sendTelegramMessage(
   htmlText: string,
   fetchImpl: FetchLike = fetch,
   timeoutMs = 10_000,
+  allowedUserId?: string,
 ): Promise<TelegramSendResult> {
+  // F11: Centralized recipient check directly before calling Telegram API
+  if (
+    !allowedUserId ||
+    !chatId ||
+    String(chatId).trim() !== String(allowedUserId).trim()
+  ) {
+    return {
+      outcome: 'http_error',
+      httpStatus: 403,
+      messageId: null,
+      retryAfterSeconds: null,
+      isPermanent: true,
+      errorDetail: 'Получатель не разрешён политикой безопасности',
+    };
+  }
+
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort('telegram_timeout'), timeoutMs);
 
@@ -133,9 +151,26 @@ export async function sendTelegramMessage(
   }
 }
 
+export function sendOwnerTelegramMessage(
+  env: Env,
+  htmlText: string,
+  fetchImpl: FetchLike = fetch,
+  timeoutMs = 10_000,
+): Promise<TelegramSendResult> {
+  return sendTelegramMessage(
+    env.TELEGRAM_BOT_TOKEN,
+    env.ALLOWED_TELEGRAM_USER_ID,
+    htmlText,
+    fetchImpl,
+    timeoutMs,
+    env.ALLOWED_TELEGRAM_USER_ID,
+  );
+}
+
 export function computeNextRetryDelayMs(attempts: number, retryAfterSeconds: number | null): number {
   if (retryAfterSeconds !== null) {
-    return Math.min(MAX_RETRY_DELAY_MS, retryAfterSeconds * 1000);
+    // F14: Respect Telegram retry_after without artificial 30-minute cap
+    return retryAfterSeconds * 1000;
   }
   const exponentialMs = Math.pow(2, Math.max(0, attempts - 1)) * 60_000;
   return Math.min(MAX_RETRY_DELAY_MS, exponentialMs);
@@ -162,11 +197,10 @@ export async function processNotificationQueue(
 
   const recovered = resetStuck.meta.changes ?? 0;
 
-  // Select ready items, preserving outage -> recovery order per incident, without blocking queue (F05)
+  // Select ready items, preserving outage -> recovery order per incident, without blocking queue (F05, F14)
   const { results } = await env.DB.prepare(
     `SELECT q.* FROM notification_queue q
      WHERE q.status IN ('pending', 'failed')
-       AND q.is_permanent_error = 0
        AND q.next_retry_at <= ?
        AND (
          q.event_type != 'recovery'
@@ -176,10 +210,9 @@ export async function processNotificationQueue(
            WHERE o.incident_id = q.incident_id
              AND o.event_type = 'outage'
              AND o.status != 'sent'
-             AND o.is_permanent_error = 0
          )
        )
-     ORDER BY q.next_retry_at ASC, q.created_at ASC, q.id ASC
+     ORDER BY q.is_permanent_error ASC, q.next_retry_at ASC, q.created_at ASC, q.id ASC
      LIMIT 10`,
   )
     .bind(now)
@@ -193,6 +226,7 @@ export async function processNotificationQueue(
     const attemptId = crypto.randomUUID();
     const sendingExpiresAt = attemptNow + SENDING_LEASE_MS;
 
+    // F14: Enforce next_retry_at directly in the atomic claim
     const claim = await env.DB.prepare(
       `UPDATE notification_queue
        SET status = 'sending',
@@ -201,22 +235,16 @@ export async function processNotificationQueue(
            attempts = attempts + 1
        WHERE id = ?
          AND status IN ('pending', 'failed')
-         AND is_permanent_error = 0`,
+         AND next_retry_at <= ?`,
     )
-      .bind(attemptId, sendingExpiresAt, row.id)
+      .bind(attemptId, sendingExpiresAt, row.id, attemptNow)
       .run();
 
     if ((claim.meta.changes ?? 0) !== 1) {
       continue;
     }
 
-    const result = await sendTelegramMessage(
-      env.TELEGRAM_BOT_TOKEN,
-      env.ALLOWED_TELEGRAM_USER_ID,
-      row.message_html,
-      fetchImpl,
-    );
-
+    const result = await sendOwnerTelegramMessage(env, row.message_html, fetchImpl);
     const finishNow = nowMs();
 
     await env.DB.prepare(
@@ -238,6 +266,7 @@ export async function processNotificationQueue(
       await env.DB.prepare(
         `UPDATE notification_queue
          SET status = 'sent',
+             is_permanent_error = 0,
              sent_at = ?,
              telegram_message_id = ?,
              last_error = NULL,
@@ -254,8 +283,9 @@ export async function processNotificationQueue(
         result.outcome === 'network_uncertain'
           ? row.uncertain_attempts + 1
           : row.uncertain_attempts;
-      const nextRetryAt =
-        finishNow + computeNextRetryDelayMs(nextAttempts, result.retryAfterSeconds);
+      const nextRetryAt = result.isPermanent
+        ? finishNow + PERMANENT_RECHECK_DELAY_MS
+        : finishNow + computeNextRetryDelayMs(nextAttempts, result.retryAfterSeconds);
 
       await env.DB.prepare(
         `UPDATE notification_queue

@@ -125,6 +125,45 @@ async function countChecksExactRange(
   );
 }
 
+interface MergedInterval {
+  start: number;
+  end: number;
+  inclusiveEnd: boolean;
+}
+
+function mergeIncidentIntervals(
+  incidents: Array<{ started_at: number; recovered_at: number | null }>,
+  obsStart: number,
+  now: number,
+): MergedInterval[] {
+  const raw: MergedInterval[] = [];
+  for (const inc of incidents) {
+    const start = Math.max(obsStart, inc.started_at);
+    const isOpen = inc.recovered_at === null;
+    const end = Math.min(now, inc.recovered_at ?? now);
+    if (end > start || (isOpen && end === start)) {
+      raw.push({ start, end, inclusiveEnd: isOpen && end === now });
+    }
+  }
+  raw.sort((a, b) => a.start - b.start);
+
+  const merged: MergedInterval[] = [];
+  for (const cur of raw) {
+    const prev = merged[merged.length - 1];
+    if (prev && cur.start <= prev.end) {
+      if (cur.end > prev.end) {
+        prev.end = cur.end;
+        prev.inclusiveEnd = cur.inclusiveEnd;
+      } else if (cur.end === prev.end) {
+        prev.inclusiveEnd = prev.inclusiveEnd || cur.inclusiveEnd;
+      }
+    } else {
+      merged.push({ ...cur });
+    }
+  }
+  return merged;
+}
+
 export async function calculateUptimeWindow(
   db: D1Database,
   label: string,
@@ -152,25 +191,8 @@ export async function calculateUptimeWindow(
 
   const totalChecks = await countChecksExactRange(db, obsStart, now);
   const expectedFromSpan =
-    obsSpanMs < MINUTE_MS ? Math.max(1, totalChecks) : Math.floor(obsSpanMs / MINUTE_MS) + 1;
+    obsSpanMs < MINUTE_MS ? Math.max(1, totalChecks) : Math.round(obsSpanMs / MINUTE_MS);
   const expectedChecks = Math.max(totalChecks, expectedFromSpan);
-
-  const { results: overlappingIncidents } = await db
-    .prepare(
-      `SELECT started_at, recovered_at FROM incidents
-       WHERE started_at <= ? AND (recovered_at IS NULL OR recovered_at >= ?)`,
-    )
-    .bind(now, obsStart)
-    .all<{ started_at: number; recovered_at: number | null }>();
-
-  let confirmedDowntimeMs = 0;
-  for (const inc of overlappingIncidents) {
-    const incStart = Math.max(obsStart, inc.started_at);
-    const incEnd = Math.min(now, inc.recovered_at ?? now);
-    if (incEnd > incStart) {
-      confirmedDowntimeMs += incEnd - incStart;
-    }
-  }
 
   if (totalChecks === 0) {
     return {
@@ -185,12 +207,33 @@ export async function calculateUptimeWindow(
     };
   }
 
+  const { results: overlappingIncidents } = await db
+    .prepare(
+      `SELECT started_at, recovered_at FROM incidents
+       WHERE started_at <= ? AND (recovered_at IS NULL OR recovered_at >= ?)`,
+    )
+    .bind(now, obsStart)
+    .all<{ started_at: number; recovered_at: number | null }>();
+
+  const intervals = mergeIncidentIntervals(overlappingIncidents, obsStart, now);
+  let unavailableChecks = 0;
+  for (const iv of intervals) {
+    const sql = iv.inclusiveEnd
+      ? 'SELECT COUNT(*) AS cnt FROM checks WHERE checked_at >= ? AND checked_at <= ?'
+      : 'SELECT COUNT(*) AS cnt FROM checks WHERE checked_at >= ? AND checked_at < ?';
+    const row = await db.prepare(sql).bind(iv.start, iv.end).first<{ cnt: number }>();
+    unavailableChecks += Number(row?.cnt ?? 0);
+  }
+
+  unavailableChecks = Math.min(totalChecks, unavailableChecks);
+  const availableChecks = Math.max(0, totalChecks - unavailableChecks);
+
+  const availableMs = availableChecks * MINUTE_MS;
+  const unavailableMs = unavailableChecks * MINUTE_MS;
+  const knownMs = availableMs + unavailableMs;
+
+  const uptimePct = knownMs > 0 ? Math.min(100, (availableMs / knownMs) * 100) : null;
   const completenessPct = Math.min(100, (totalChecks / expectedChecks) * 100);
-  const observedMs =
-    obsSpanMs === 0 ? MINUTE_MS : Math.min(obsSpanMs, totalChecks * MINUTE_MS);
-  const effectiveDowntimeMs = Math.min(observedMs, confirmedDowntimeMs);
-  const uptimeMs = Math.max(0, observedMs - effectiveDowntimeMs);
-  const uptimePct = observedMs > 0 ? Math.min(100, (uptimeMs / observedMs) * 100) : null;
 
   return {
     label,
@@ -198,7 +241,7 @@ export async function calculateUptimeWindow(
     totalChecks,
     expectedChecks,
     completenessPct,
-    confirmedDowntimeMs: effectiveDowntimeMs,
+    confirmedDowntimeMs: unavailableMs,
     actualStartAt: obsStart,
     isShortHistory,
   };

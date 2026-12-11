@@ -425,7 +425,7 @@ describe('F06 & Migration compatibility', () => {
     row = await db.prepare('SELECT * FROM telegram_updates WHERE update_id = 500').first<TelegramUpdateRow>();
     expect(row?.status).toBe('done');
 
-    // Unauthorized private user -> receives rejection message
+    // Unauthorized private user -> ignored without reply or D1 record
     const alienReq = new Request('https://worker.example/telegram/webhook', {
       method: 'POST',
       headers: { 'X-Telegram-Bot-Api-Secret-Token': 'super-secret-token' },
@@ -440,9 +440,9 @@ describe('F06 & Migration compatibility', () => {
         },
       }),
     });
-    await handleTelegramWebhook(alienReq, env, () => now, tgFetch);
-    expect(sent[1]?.chat_id).toBe('999999');
-    expect(sent[1]?.text).toBe('Пожалуйста уходи, ты мне не нравишься.');
+    const alienRes = await handleTelegramWebhook(alienReq, env, () => now, tgFetch);
+    expect(alienRes.status).toBe(200);
+    expect(sent).toHaveLength(1);
   });
 
   it('preserves existing 0001_init data when applying 0002_reliability migration', async () => {

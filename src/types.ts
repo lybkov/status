@@ -76,13 +76,15 @@ export interface NotificationQueueRow {
 export interface TelegramUpdateRow {
   update_id: number;
   received_at: number;
-  status: 'processing' | 'done' | 'failed';
+  status: 'processing' | 'done' | 'failed' | 'permanent_error';
   chat_id: number | null;
   command: string | null;
   reply_html: string | null;
   attempts: number;
   next_retry_at: number | null;
   last_error: string | null;
+  lock_owner: string | null;
+  lock_expires_at: number | null;
 }
 
 export interface TelegramUser {
