@@ -107,7 +107,7 @@ export async function retryPendingTelegramReplies(
     `SELECT * FROM telegram_updates
      WHERE (
        (status IN ('failed', 'permanent_error') AND (next_retry_at IS NULL OR next_retry_at <= ?))
-       OR (status = 'processing' AND lock_expires_at IS NOT NULL AND lock_expires_at < ?)
+       OR (status = 'processing' AND (lock_expires_at IS NULL OR lock_expires_at < ?))
      )
      ORDER BY received_at ASC
      LIMIT 5`,
@@ -128,9 +128,10 @@ export async function retryPendingTelegramReplies(
            lock_expires_at = ?
        WHERE update_id = ?
          AND status != 'done'
-         AND (lock_expires_at IS NULL OR lock_expires_at < ?)`,
+         AND (lock_expires_at IS NULL OR lock_expires_at < ?)
+         AND (status = 'processing' OR next_retry_at IS NULL OR next_retry_at <= ?)`,
     )
-      .bind(lockOwner, lockExpiresAt, row.update_id, attemptNow)
+      .bind(lockOwner, lockExpiresAt, row.update_id, attemptNow, attemptNow)
       .run();
 
     if ((claim.meta.changes ?? 0) !== 1) {
@@ -230,9 +231,10 @@ export async function handleTelegramWebhook(
            lock_expires_at = ?
        WHERE update_id = ?
          AND status != 'done'
-         AND (lock_expires_at IS NULL OR lock_expires_at < ?)`,
+         AND (lock_expires_at IS NULL OR lock_expires_at < ?)
+         AND (status = 'processing' OR next_retry_at IS NULL OR next_retry_at <= ?)`,
     )
-      .bind(lockOwner, lockExpiresAt, update.update_id, now)
+      .bind(lockOwner, lockExpiresAt, update.update_id, now, now)
       .run();
 
     if ((takeoverRes.meta.changes ?? 0) !== 1) {
@@ -271,12 +273,16 @@ export async function handleTelegramWebhook(
       fetchImpl,
     );
   } finally {
+    const fallbackRetryAt = nowMs() + 60_000;
     await env.DB.prepare(
       `UPDATE telegram_updates
-       SET lock_owner = NULL, lock_expires_at = NULL
+       SET status = 'failed',
+           next_retry_at = COALESCE(next_retry_at, ?),
+           lock_owner = NULL,
+           lock_expires_at = NULL
        WHERE update_id = ? AND lock_owner = ? AND status = 'processing'`,
     )
-      .bind(update.update_id, lockOwner)
+      .bind(fallbackRetryAt, update.update_id, lockOwner)
       .run();
   }
 

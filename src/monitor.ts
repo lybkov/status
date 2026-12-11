@@ -242,6 +242,22 @@ export async function runMonitoringCycle(
     const failInt = check.ok ? 0 : 1;
     const firstCheckAt = state.first_check_at ?? check.checkedAt;
 
+    // F19: Compute exact observed interval duration for hourly_stats
+    const hasConsecutivePrev =
+      state.last_check_at !== null && check.checkedAt - state.last_check_at <= MISSED_CHECK_GAP_MS;
+    const intervalMs = hasConsecutivePrev
+      ? Math.max(0, check.checkedAt - state.last_check_at!)
+      : 60_000;
+    const prevHourStart =
+      hasConsecutivePrev && state.last_check_at !== null
+        ? Math.floor(state.last_check_at / HOUR_MS) * HOUR_MS
+        : hourStart;
+    const crossesHour = hasConsecutivePrev && prevHourStart < hourStart;
+    const part1Ms = crossesHour && state.last_check_at !== null ? hourStart - state.last_check_at : 0;
+    const part2Ms = crossesHour ? check.checkedAt - hourStart : intervalMs;
+    const availPart2 = check.ok ? part2Ms : 0;
+    const unavailPart2 = check.ok ? 0 : part2Ms;
+
     const lockGuardSubquery =
       'SELECT 1 FROM monitor_state WHERE id = 1 AND lock_owner = ? AND lock_until >= ?';
 
@@ -260,16 +276,47 @@ export async function runMonitoringCycle(
         commitNow,
       ),
       env.DB.prepare(
-        `INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms)
-         SELECT ?, 1, ?, ?, ?
+        `INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms)
+         SELECT ?, 1, ?, ?, ?, ?, ?
          WHERE EXISTS (${lockGuardSubquery})
          ON CONFLICT(hour_start) DO UPDATE SET
            total_checks = total_checks + 1,
            ok_checks = ok_checks + excluded.ok_checks,
            failed_checks = failed_checks + excluded.failed_checks,
-           sum_response_ms = sum_response_ms + excluded.sum_response_ms`,
-      ).bind(hourStart, okInt, failInt, check.responseTimeMs, lockOwner, commitNow),
+           sum_response_ms = sum_response_ms + excluded.sum_response_ms,
+           available_ms = available_ms + excluded.available_ms,
+           unavailable_ms = unavailable_ms + excluded.unavailable_ms`,
+      ).bind(
+        hourStart,
+        okInt,
+        failInt,
+        check.responseTimeMs,
+        availPart2,
+        unavailPart2,
+        lockOwner,
+        commitNow,
+      ),
     ];
+
+    if (crossesHour && part1Ms > 0) {
+      const prevWasOk = state.last_ok === 1;
+      batchStatements.push(
+        env.DB.prepare(
+          `INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms)
+           SELECT ?, 0, 0, 0, 0, ?, ?
+           WHERE EXISTS (${lockGuardSubquery})
+           ON CONFLICT(hour_start) DO UPDATE SET
+             available_ms = available_ms + excluded.available_ms,
+             unavailable_ms = unavailable_ms + excluded.unavailable_ms`,
+        ).bind(
+          prevHourStart,
+          prevWasOk ? part1Ms : 0,
+          prevWasOk ? 0 : part1Ms,
+          lockOwner,
+          commitNow,
+        ),
+      );
+    }
 
     let incidentIdExpr: string | number | null = state.current_incident_id;
 
