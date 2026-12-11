@@ -16,12 +16,12 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
-        await runMonitoringCycle(env, Date.now, fetch, controller.scheduledTime);
-        await processNotificationQueue(env, Date.now, fetch);
-        await retryPendingTelegramReplies(env, Date.now, fetch);
         if (await isBackfillPending(env.DB)) {
           await recomputeHourlyStatsBatch(env.DB, Date.now(), 24);
         }
+        await runMonitoringCycle(env, Date.now, fetch, controller.scheduledTime);
+        await processNotificationQueue(env, Date.now, fetch);
+        await retryPendingTelegramReplies(env, Date.now, fetch);
       })(),
     );
   },
