@@ -5,7 +5,6 @@ import {
   DAY_MS,
   isBackfillPending,
   MINUTE_MS,
-  recomputeHourlyStatsBatch,
   type UptimeWindowResult,
 } from './uptime';
 
@@ -106,15 +105,13 @@ export async function handleUptimeCommand(env: Env, now = Date.now()): Promise<s
     ].join('\n');
   }
 
+  // F26: /uptime is strictly read-only and never modifies D1 aggregates
   if (await isBackfillPending(env.DB)) {
-    const res = await recomputeHourlyStatsBatch(env.DB, now, 24);
-    if (!res.completed) {
-      return [
-        '📈 <b>Доступность инфраструктуры</b>',
-        '',
-        '⏳ Выполняется пересчёт исторических агрегатов Uptime. Повторите запрос через несколько секунд.',
-      ].join('\n');
-    }
+    return [
+      '📈 <b>Доступность инфраструктуры</b>',
+      '',
+      '⏳ Выполняется пересчёт исторических агрегатов Uptime. Повторите запрос через несколько секунд.',
+    ].join('\n');
   }
 
   const windows = [

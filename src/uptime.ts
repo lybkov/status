@@ -3,6 +3,7 @@ export const HOUR_MS = 3_600_000;
 export const DAY_MS = 86_400_000;
 export const MISSED_CHECK_GAP_MS = 90_000;
 export const UPTIME_ENGINE_VERSION = 1;
+const BACKFILL_LOCK_TTL_MS = 45_000;
 
 export interface CheckRecord {
   checked_at: number;
@@ -35,6 +36,13 @@ export interface UptimeWindowResult {
   isShortHistory: boolean;
 }
 
+export interface BackfillResult {
+  processedHours: number;
+  staleRejectedHours: number;
+  completed: boolean;
+  skippedDueToLock: boolean;
+}
+
 function mergeIncidents(incidents: IncidentInterval[]): Array<{ start: number; end: number }> {
   const sorted = incidents
     .map((i) => ({ start: i.started_at, end: i.recovered_at ?? Number.POSITIVE_INFINITY }))
@@ -54,7 +62,7 @@ function mergeIncidents(incidents: IncidentInterval[]): Array<{ start: number; e
 
 /**
  * Single source of truth for classifying consecutive observed check intervals
- * into available, unavailable, and unknown milliseconds within [rangeStart, rangeEnd].
+ * into available, unavailable, and unknown milliseconds within half-open [rangeStart, rangeEnd).
  */
 export function classifyObservedIntervals(
   checks: CheckRecord[],
@@ -111,112 +119,397 @@ export function classifyObservedIntervals(
   return { availableMs, unavailableMs, unknownMs };
 }
 
+/**
+ * Builds atomic D1 statements for hourly_stats during a monitoring cycle,
+ * using classifyObservedIntervals as the sole classification rule (F27).
+ */
+export async function buildHourlyStatsUpdatesForMonitoring(
+  db: D1Database,
+  params: {
+    checkAt: number;
+    okInt: number;
+    responseTimeMs: number;
+    prevCheckAt: number | null;
+    prevOk: number | null;
+    isCurrentlyDown: boolean;
+    confirmOutageStartedAt: number | null;
+    confirmRecoveryRecoveredAt: number | null;
+    currentIncidentId: number | null;
+    lockOwner: string;
+    commitNow: number;
+  },
+): Promise<D1PreparedStatement[]> {
+  const {
+    checkAt,
+    okInt,
+    responseTimeMs,
+    prevCheckAt,
+    prevOk,
+    isCurrentlyDown,
+    confirmOutageStartedAt,
+    confirmRecoveryRecoveredAt,
+    currentIncidentId,
+    lockOwner,
+    commitNow,
+  } = params;
+
+  const hourStart = Math.floor(checkAt / HOUR_MS) * HOUR_MS;
+  const failInt = okInt === 1 ? 0 : 1;
+  const lockGuardSubquery =
+    'SELECT 1 FROM monitor_state WHERE id = 1 AND lock_owner = ? AND lock_until >= ?';
+
+  if (confirmOutageStartedAt !== null || (confirmRecoveryRecoveredAt !== null && currentIncidentId !== null)) {
+    const affectedStart = confirmOutageStartedAt ?? confirmRecoveryRecoveredAt!;
+    const startHour = Math.floor(affectedStart / HOUR_MS) * HOUR_MS;
+
+    const [checksRes, incidentsRes] = await Promise.all([
+      db
+        .prepare(
+          `SELECT checked_at, ok, response_time_ms FROM checks
+           WHERE checked_at >= ? AND checked_at < ?
+           ORDER BY checked_at ASC`,
+        )
+        .bind(startHour - MISSED_CHECK_GAP_MS, checkAt)
+        .all<CheckRecord>(),
+      db
+        .prepare(
+          `SELECT id, started_at, recovered_at FROM incidents
+           WHERE started_at < ? AND (recovered_at IS NULL OR recovered_at > ?)`,
+        )
+        .bind(checkAt + 1, startHour)
+        .all<{ id: number; started_at: number; recovered_at: number | null }>(),
+    ]);
+
+    const allChecks: CheckRecord[] = [
+      ...checksRes.results,
+      { checked_at: checkAt, ok: okInt, response_time_ms: responseTimeMs },
+    ];
+    const allIncidents: IncidentInterval[] = incidentsRes.results.map((inc) =>
+      confirmRecoveryRecoveredAt !== null && currentIncidentId !== null && inc.id === currentIncidentId
+        ? { started_at: inc.started_at, recovered_at: confirmRecoveryRecoveredAt }
+        : { started_at: inc.started_at, recovered_at: inc.recovered_at },
+    );
+    if (confirmOutageStartedAt !== null) {
+      allIncidents.push({ started_at: confirmOutageStartedAt, recovered_at: null });
+    }
+
+    const stmts: D1PreparedStatement[] = [];
+    for (let h = startHour; h <= hourStart; h += HOUR_MS) {
+      const hEnd = h + HOUR_MS;
+      const dur = classifyObservedIntervals(allChecks, allIncidents, h, hEnd);
+      let total = 0;
+      let ok = 0;
+      let failed = 0;
+      let sumResp = 0;
+      for (const c of allChecks) {
+        if (c.checked_at >= h && c.checked_at < hEnd) {
+          total++;
+          if (c.ok === 1) ok++;
+          else failed++;
+          sumResp += c.response_time_ms ?? 0;
+        }
+      }
+      stmts.push(
+        db
+          .prepare(
+            `INSERT INTO hourly_stats
+             (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms, engine_version, revision)
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, 1
+             WHERE EXISTS (${lockGuardSubquery})
+             ON CONFLICT(hour_start) DO UPDATE SET
+               total_checks = excluded.total_checks,
+               ok_checks = excluded.ok_checks,
+               failed_checks = excluded.failed_checks,
+               sum_response_ms = excluded.sum_response_ms,
+               available_ms = excluded.available_ms,
+               unavailable_ms = excluded.unavailable_ms,
+               engine_version = excluded.engine_version,
+               revision = hourly_stats.revision + 1`,
+          )
+          .bind(
+            h,
+            total,
+            ok,
+            failed,
+            sumResp,
+            dur.availableMs,
+            dur.unavailableMs,
+            UPTIME_ENGINE_VERSION,
+            lockOwner,
+            commitNow,
+          ),
+      );
+    }
+    return stmts;
+  }
+
+  // Incremental path: uses the exact same classifyObservedIntervals function
+  const pairChecks: CheckRecord[] =
+    prevCheckAt !== null
+      ? [
+          { checked_at: prevCheckAt, ok: prevOk ?? 1 },
+          { checked_at: checkAt, ok: okInt },
+        ]
+      : [{ checked_at: checkAt, ok: okInt }];
+  const pairIncidents: IncidentInterval[] =
+    isCurrentlyDown && prevCheckAt !== null
+      ? [{ started_at: prevCheckAt, recovered_at: null }]
+      : [];
+
+  const curDur = classifyObservedIntervals(pairChecks, pairIncidents, hourStart, hourStart + HOUR_MS);
+  const stmts: D1PreparedStatement[] = [
+    db
+      .prepare(
+        `INSERT INTO hourly_stats
+         (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms, engine_version, revision)
+         SELECT ?, 1, ?, ?, ?, ?, ?, ?, 1
+         WHERE EXISTS (${lockGuardSubquery})
+         ON CONFLICT(hour_start) DO UPDATE SET
+           total_checks = total_checks + 1,
+           ok_checks = ok_checks + excluded.ok_checks,
+           failed_checks = failed_checks + excluded.failed_checks,
+           sum_response_ms = sum_response_ms + excluded.sum_response_ms,
+           available_ms = available_ms + excluded.available_ms,
+           unavailable_ms = unavailable_ms + excluded.unavailable_ms,
+           engine_version = excluded.engine_version,
+           revision = hourly_stats.revision + 1`,
+      )
+      .bind(
+        hourStart,
+        okInt,
+        failInt,
+        responseTimeMs,
+        curDur.availableMs,
+        curDur.unavailableMs,
+        UPTIME_ENGINE_VERSION,
+        lockOwner,
+        commitNow,
+      ),
+  ];
+
+  if (prevCheckAt !== null) {
+    const prevHourStart = Math.floor(prevCheckAt / HOUR_MS) * HOUR_MS;
+    if (prevHourStart < hourStart) {
+      const prevDur = classifyObservedIntervals(
+        pairChecks,
+        pairIncidents,
+        prevHourStart,
+        prevHourStart + HOUR_MS,
+      );
+      if (prevDur.availableMs > 0 || prevDur.unavailableMs > 0) {
+        stmts.push(
+          db
+            .prepare(
+              `INSERT INTO hourly_stats
+               (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms, engine_version, revision)
+               SELECT ?, 0, 0, 0, 0, ?, ?, ?, 1
+               WHERE EXISTS (${lockGuardSubquery})
+               ON CONFLICT(hour_start) DO UPDATE SET
+                 available_ms = available_ms + excluded.available_ms,
+                 unavailable_ms = unavailable_ms + excluded.unavailable_ms,
+                 engine_version = excluded.engine_version,
+                 revision = hourly_stats.revision + 1`,
+            )
+            .bind(
+              prevHourStart,
+              prevDur.availableMs,
+              prevDur.unavailableMs,
+              UPTIME_ENGINE_VERSION,
+              lockOwner,
+              commitNow,
+            ),
+        );
+      }
+    }
+  }
+
+  return stmts;
+}
+
 export async function recomputeHourlyStatsBatch(
   db: D1Database,
   now: number,
-  batchSizeHours = 24,
-): Promise<{ processedHours: number; completed: boolean }> {
-  const { results: pendingHours } = await db
-    .prepare(
-      `SELECT hour_start FROM hourly_stats
-       WHERE engine_version < ?
-       ORDER BY hour_start ASC
-       LIMIT ?`,
-    )
-    .bind(UPTIME_ENGINE_VERSION, batchSizeHours)
-    .all<{ hour_start: number }>();
+  batchSizeHours = 12,
+  beforeWriteHook?: () => Promise<void>,
+): Promise<BackfillResult> {
+  const lockOwner = crypto.randomUUID();
+  const lockUntil = now + BACKFILL_LOCK_TTL_MS;
 
-  if (pendingHours.length === 0) {
-    await db
-      .prepare(
-        `UPDATE monitor_state
-         SET uptime_engine_version = ?, backfill_completed_at = COALESCE(backfill_completed_at, ?)
-         WHERE id = 1`,
-      )
-      .bind(UPTIME_ENGINE_VERSION, now)
-      .run();
-    return { processedHours: 0, completed: true };
+  await db.prepare("INSERT OR IGNORE INTO monitor_state (id, status) VALUES (1, 'unknown')").run();
+
+  const lockRes = await db
+    .prepare(
+      `UPDATE monitor_state
+       SET backfill_lock_owner = ?, backfill_lock_until = ?
+       WHERE id = 1 AND (backfill_lock_until IS NULL OR backfill_lock_until < ?)`,
+    )
+    .bind(lockOwner, lockUntil, now)
+    .run();
+
+  if ((lockRes.meta.changes ?? 0) !== 1) {
+    return {
+      processedHours: 0,
+      staleRejectedHours: 0,
+      completed: false,
+      skippedDueToLock: true,
+    };
   }
 
-  const minHour = pendingHours[0]!.hour_start;
-  const maxHour = pendingHours[pendingHours.length - 1]!.hour_start + HOUR_MS;
-
-  const [checksRes, incidentsRes] = await Promise.all([
-    db
+  try {
+    const { results: pendingHours } = await db
       .prepare(
-        `SELECT checked_at, ok, response_time_ms FROM checks
-         WHERE checked_at >= ? AND checked_at <= ?
-         ORDER BY checked_at ASC`,
+        `SELECT hour_start, revision FROM hourly_stats
+         WHERE engine_version < ?
+         ORDER BY hour_start ASC
+         LIMIT ?`,
       )
-      .bind(minHour - MISSED_CHECK_GAP_MS, maxHour + MISSED_CHECK_GAP_MS)
-      .all<CheckRecord>(),
-    db
-      .prepare(
-        `SELECT started_at, recovered_at FROM incidents
-         WHERE started_at <= ? AND (recovered_at IS NULL OR recovered_at >= ?)`,
-      )
-      .bind(maxHour, minHour)
-      .all<IncidentInterval>(),
-  ]);
+      .bind(UPTIME_ENGINE_VERSION, batchSizeHours)
+      .all<{ hour_start: number; revision: number }>();
 
-  const checks = checksRes.results;
-  const incidents = incidentsRes.results;
-  const updateStmts: D1PreparedStatement[] = [];
-
-  for (const { hour_start: h } of pendingHours) {
-    const hEnd = h + HOUR_MS;
-    const dur = classifyObservedIntervals(checks, incidents, h, hEnd);
-
-    let total = 0;
-    let ok = 0;
-    let failed = 0;
-    let sumResp = 0;
-    for (const c of checks) {
-      if (c.checked_at >= h && c.checked_at < hEnd) {
-        total++;
-        if (c.ok === 1) ok++;
-        else failed++;
-        sumResp += c.response_time_ms ?? 0;
-      }
+    if (pendingHours.length === 0) {
+      await db
+        .prepare(
+          `UPDATE monitor_state
+           SET uptime_engine_version = ?, backfill_completed_at = COALESCE(backfill_completed_at, ?)
+           WHERE id = 1 AND backfill_lock_owner = ?`,
+        )
+        .bind(UPTIME_ENGINE_VERSION, now, lockOwner)
+        .run();
+      return {
+        processedHours: 0,
+        staleRejectedHours: 0,
+        completed: true,
+        skippedDueToLock: false,
+      };
     }
 
-    updateStmts.push(
+    const minHour = pendingHours[0]!.hour_start;
+    const maxHour = pendingHours[pendingHours.length - 1]!.hour_start + HOUR_MS;
+
+    const [checksRes, incidentsRes] = await Promise.all([
       db
         .prepare(
-          `UPDATE hourly_stats
-           SET total_checks = ?,
-               ok_checks = ?,
-               failed_checks = ?,
-               sum_response_ms = ?,
-               available_ms = ?,
-               unavailable_ms = ?,
-               engine_version = ?
-           WHERE hour_start = ?`,
+          `SELECT checked_at, ok, response_time_ms FROM checks
+           WHERE checked_at >= ? AND checked_at < ?
+           ORDER BY checked_at ASC`,
         )
-        .bind(total, ok, failed, sumResp, dur.availableMs, dur.unavailableMs, UPTIME_ENGINE_VERSION, h),
-    );
-  }
+        .bind(minHour - MISSED_CHECK_GAP_MS, maxHour + MISSED_CHECK_GAP_MS)
+        .all<CheckRecord>(),
+      db
+        .prepare(
+          `SELECT started_at, recovered_at FROM incidents
+           WHERE started_at < ? AND (recovered_at IS NULL OR recovered_at > ?)`,
+        )
+        .bind(maxHour, minHour)
+        .all<IncidentInterval>(),
+    ]);
 
-  await db.batch(updateStmts);
+    if (beforeWriteHook) {
+      await beforeWriteHook();
+    }
 
-  const remaining = await db
-    .prepare('SELECT COUNT(*) AS cnt FROM hourly_stats WHERE engine_version < ?')
-    .bind(UPTIME_ENGINE_VERSION)
-    .first<{ cnt: number }>();
+    const checks = checksRes.results;
+    const incidents = incidentsRes.results;
+    const updateStmts: D1PreparedStatement[] = [];
 
-  const completed = Number(remaining?.cnt ?? 0) === 0;
-  if (completed) {
+    for (const { hour_start: h, revision } of pendingHours) {
+      const hEnd = h + HOUR_MS;
+      const dur = classifyObservedIntervals(checks, incidents, h, hEnd);
+
+      let total = 0;
+      let ok = 0;
+      let failed = 0;
+      let sumResp = 0;
+      let maxCheckedAt = -1;
+      for (const c of checks) {
+        if (c.checked_at >= h && c.checked_at < hEnd) {
+          total++;
+          if (c.ok === 1) ok++;
+          else failed++;
+          sumResp += c.response_time_ms ?? 0;
+          if (c.checked_at > maxCheckedAt) maxCheckedAt = c.checked_at;
+        }
+      }
+
+      // F26: Reject stale aggregate write if revision changed or newer check arrived in [h, hEnd)
+      updateStmts.push(
+        db
+          .prepare(
+            `UPDATE hourly_stats
+             SET total_checks = ?,
+                 ok_checks = ?,
+                 failed_checks = ?,
+                 sum_response_ms = ?,
+                 available_ms = ?,
+                 unavailable_ms = ?,
+                 engine_version = ?,
+                 revision = revision + 1
+             WHERE hour_start = ?
+               AND revision = ?
+               AND EXISTS (SELECT 1 FROM monitor_state WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?)
+               AND NOT EXISTS (
+                 SELECT 1 FROM checks
+                 WHERE checked_at >= ? AND checked_at < ? AND checked_at > ?
+               )`,
+          )
+          .bind(
+            total,
+            ok,
+            failed,
+            sumResp,
+            dur.availableMs,
+            dur.unavailableMs,
+            UPTIME_ENGINE_VERSION,
+            h,
+            revision,
+            lockOwner,
+            now,
+            h,
+            hEnd,
+            maxCheckedAt,
+          ),
+      );
+    }
+
+    const results = await db.batch(updateStmts);
+    let processedHours = 0;
+    let staleRejectedHours = 0;
+    for (const r of results) {
+      if ((r.meta.changes ?? 0) === 1) processedHours++;
+      else staleRejectedHours++;
+    }
+
+    const remaining = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM hourly_stats WHERE engine_version < ?')
+      .bind(UPTIME_ENGINE_VERSION)
+      .first<{ cnt: number }>();
+
+    const completed = Number(remaining?.cnt ?? 0) === 0;
+    if (completed) {
+      await db
+        .prepare(
+          `UPDATE monitor_state
+           SET uptime_engine_version = ?, backfill_completed_at = ?
+           WHERE id = 1 AND backfill_lock_owner = ?`,
+        )
+        .bind(UPTIME_ENGINE_VERSION, now, lockOwner)
+        .run();
+    }
+
+    return {
+      processedHours,
+      staleRejectedHours,
+      completed,
+      skippedDueToLock: false,
+    };
+  } finally {
     await db
       .prepare(
-        `UPDATE monitor_state
-         SET uptime_engine_version = ?, backfill_completed_at = ?
-         WHERE id = 1`,
+        'UPDATE monitor_state SET backfill_lock_owner = NULL, backfill_lock_until = NULL WHERE id = 1 AND backfill_lock_owner = ?',
       )
-      .bind(UPTIME_ENGINE_VERSION, now)
+      .bind(lockOwner)
       .run();
   }
-
-  return { processedHours: pendingHours.length, completed };
 }
 
 export async function isBackfillPending(db: D1Database): Promise<boolean> {
@@ -237,10 +530,12 @@ async function computeBoundaryChecksDurations(
     return { availableMs: 0, unavailableMs: 0, count: 0 };
   }
 
+  // Read neighboring checks outside [rangeStart, rangeEnd) only for interval classification,
+  // while counting strictly within half-open [rangeStart, rangeEnd) (F28).
   const { results } = await db
     .prepare(
       `SELECT checked_at, ok FROM checks
-       WHERE checked_at >= ? AND checked_at <= ?
+       WHERE checked_at >= ? AND checked_at < ?
        ORDER BY checked_at ASC`,
     )
     .bind(rangeStart - MISSED_CHECK_GAP_MS, rangeEnd + MISSED_CHECK_GAP_MS)
@@ -249,7 +544,7 @@ async function computeBoundaryChecksDurations(
   const dur = classifyObservedIntervals(results, incidents, rangeStart, rangeEnd);
   let count = 0;
   for (const c of results) {
-    if (c.checked_at >= rangeStart && c.checked_at <= rangeEnd) {
+    if (c.checked_at >= rangeStart && c.checked_at < rangeEnd) {
       count++;
     }
   }
@@ -289,7 +584,7 @@ export async function calculateUptimeFromEngine(
   const { results: overlappingIncidents } = await db
     .prepare(
       `SELECT started_at, recovered_at FROM incidents
-       WHERE started_at <= ? AND (recovered_at IS NULL OR recovered_at >= ?)`,
+       WHERE started_at < ? AND (recovered_at IS NULL OR recovered_at > ?)`,
     )
     .bind(now, obsStart)
     .all<IncidentInterval>();
