@@ -1,0 +1,21 @@
+name = "status"
+main = "src/index.ts"
+compatibility_date = "2025-03-01"
+
+[triggers]
+crons = ["* * * * *"]
+
+[vars]
+MONITOR_URL = "https://example.com/health"
+MONITOR_HOST = "example.com"
+TIMEZONE = "Asia/Yekaterinburg"
+CHECK_TIMEOUT_MS = "10000"
+FAILURE_THRESHOLD = "3"
+RECOVERY_THRESHOLD = "2"
+RETENTION_DAYS = "365"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "status-db"
+database_id = "YOUR_D1_DATABASE_ID"
+migrations_dir = "migrations"

@@ -1,0 +1,299 @@
+# Status — внешний мониторинг доступности инфраструктуры
+
+Автономный сервис внешнего HTTP-мониторинга на бесплатном тарифе **Cloudflare Workers Free** с хранением истории в **Cloudflare D1**, запуском по расписанию через **Cron Triggers** и уведомлениями в **Telegram**.
+
+Сервис полностью независим от отслеживаемой инфраструктуры и не требует отдельного сервера или контейнеров.
+
+---
+
+## Основные возможности
+
+- Минутные проверки `GET` указанного health-эндпоинта (таймаут 10 секунд, без кеширования, без автоматического следования перенаправлениям).
+- Строгий критерий доступности: `HTTP 200` и точное тело ответа `OK`.
+- Подтверждение сбоя после **3 последовательных ошибок** (время начала сбоя фиксируется по первой ошибке).
+- Подтверждение восстановления после **2 последовательных успешных проверок** (время восстановления фиксируется по первой успешной проверке).
+- Защита от параллельных запусков и дублирования минутных событий через атомарную блокировку в D1 (`lock_owner` + `lock_until` + `last_scheduled_minute`).
+- Учёт пропущенных проверок планировщика: серии ошибок/успехов не склеиваются через пропуск, а открытый инцидент не закрывается автоматически.
+- Надёжная очередь уведомлений в D1 с арендой (`attempt_id`, `sending_expires_at`), восстановлением зависших записей, экспоненциальным backoff, поддержкой `HTTP 429 retry_after` и сохранением порядка `outage` → `recovery`.
+- Персональный Telegram-бот: доступ только для владельца (`ALLOWED_TELEGRAM_USER_ID`) в приватном чате, проверка `X-Telegram-Bot-Api-Secret-Token`, дедупликация и повторная доставка ответов `telegram_updates`.
+- Автоматическая очистка устаревших записей старше 365 дней (незавершённые инциденты и недоставленные уведомления сохраняются).
+
+---
+
+## Архитектура
+
+```mermaid
+flowchart LR
+    Cron["Cloudflare Cron Trigger (* * * * *)"] --> Worker["Cloudflare Worker (src/index.ts)"]
+    TG["Telegram Bot API (Webhook)"] -->|POST /telegram/webhook| Worker
+    Worker -->|"GET (10s timeout, no-cache)"| Target["Целевой Health Endpoint"]
+    Worker -->|"Атомарный db.batch()"| D1[("Cloudflare D1 (status-db)")]
+    Worker -->|"Очередь уведомлений / ответы"| TG
+```
+
+---
+
+## Используемые технологии
+
+- **TypeScript** (`strict: true`)
+- **Cloudflare Workers Free**
+- **Cloudflare D1** (SQLite)
+- **Cloudflare Cron Triggers**
+- **Telegram Bot API**
+- **Wrangler CLI**
+- **Vitest** + `node:sqlite` (модульные и интеграционные тесты)
+
+---
+
+## Принцип мониторинга и подтверждения инцидентов
+
+1. Каждую минуту Cron Trigger вызывает `scheduled` обработчик.
+2. Worker атомарно захватывает блокировку в `monitor_state` с уникальным `lock_owner` и сроком действия `55` секунд, проверяя `last_scheduled_minute`.
+3. Выполняется `GET`-запрос к `MONITOR_URL` с заголовками `Cache-Control: no-cache, no-store, must-revalidate`, `cf.cacheTtl = 0` и `redirect: 'manual'`.
+4. **Подтверждение сбоя**: 3 ошибки подряд переводят статус `up` → `pending_down` → `down`. Время начала инцидента — время первой ошибки. Создаётся запись в `incidents` и уведомление `outage` в `notification_queue`.
+5. **Подтверждение восстановления**: 2 успешные проверки подряд переводят `down` → `pending_up` → `up`. Время восстановления — время первой успешной проверки. Инцидент закрывается, в очередь добавляется уведомление `recovery`.
+6. **Атомарность**: запись в `checks`, агрегация в `hourly_stats`, изменение `incidents`, постановка в `notification_queue` и обновление `monitor_state` выполняются в одном `db.batch()`, защищённом проверкой `lock_owner` и `lock_until`.
+7. **Пропущенные проверки**: если интервал между проверками превышает 90 секунд, незавершённые счётчики `pending_down` / `pending_up` сбрасываются, а открытый инцидент остаётся открытым.
+
+---
+
+## Примеры Telegram-уведомлений
+
+### Недоступность
+
+```text
+🔴 Домашняя инфраструктура недоступна
+
+Адрес: example.com
+
+Начало сбоя: 11.12.2026 20:45:00
+
+Причина: таймаут соединения.
+```
+
+### Восстановление
+
+```text
+🟢 Домашняя инфраструктура восстановлена
+
+Начало сбоя: 11.12.2026 20:45:00
+
+Восстановление: 11.12.2026 20:52:00
+
+Продолжительность простоя: 7 минут.
+```
+
+---
+
+## Команды бота
+
+- `/status` — текущее состояние инфраструктуры, последний HTTP-код, время ответа, время последней проверки, время работы без сбоев или длительность текущего сбоя (отдельно отображает ожидание подтверждения и отсутствие актуальных проверок).
+- `/uptime` — доступность за `24 часа`, `7 дней`, `30 дней`, `365 дней` с точностью до `0.01%`, полнотой наблюдений и фактическим периодом наблюдения (считается по подтверждённому времени доступности с использованием `hourly_stats` для полных часов и `checks` для граничных интервалов).
+- `/history` — последние 10 подтверждённых сбоев (текущий незавершённый сбой выводится первым).
+- `/help` (и `/start` для владельца) — справка по командам и параметрам мониторинга.
+
+---
+
+## Требования к окружению
+
+- Node.js `>= 22` (для локального запуска тестов требуется встроенный модуль `node:sqlite`)
+- npm
+- Аккаунт Cloudflare (тариф **Free**) и авторизованный Wrangler CLI (`npx wrangler login`)
+- Токен Telegram-бота от `@BotFather`
+- Ваш числовой Telegram User ID (например, через `@userinfobot`)
+
+---
+
+## Структура проекта
+
+```text
+.
+├── migrations/
+│   ├── 0001_init.sql           # Начальная схема D1
+│   └── 0002_reliability.sql    # Блокировки, аренда очереди и ретраи команд
+├── src/
+│   ├── checker.ts              # HTTP-проверка health endpoint
+│   ├── commands.ts             # /status, /uptime, /history, /help
+│   ├── index.ts                # Точка входа Worker (fetch + scheduled)
+│   ├── monitor.ts              # Конечный автомат, блокировки, очистка истории
+│   ├── notifications.ts        # Очередь уведомлений и Telegram Bot API
+│   ├── telegram.ts             # Webhook, авторизация, дедупликация и ретраи
+│   ├── time.ts                 # Форматирование дат и длительности
+│   └── types.ts                # TypeScript-типы
+├── test/
+│   ├── mockD1.ts               # Транзакционный тестовый адаптер на node:sqlite
+│   └── monitor.test.ts         # Модульные и интеграционные тесты
+├── package.json
+├── tsconfig.json
+├── wrangler.example.toml       # Шаблон конфигурации Wrangler без секретов
+└── .gitignore
+```
+
+---
+
+## Развёртывание с нуля
+
+### 1. Клонирование и установка зависимостей
+
+```bash
+git clone https://github.com/lybkov/status.git
+cd status
+npm install
+```
+
+### 2. Создание базы данных Cloudflare D1
+
+```bash
+npx wrangler login
+npx wrangler d1 create status-db
+```
+
+Скопируйте полученный `database_id` и создайте рабочую конфигурацию:
+
+```bash
+cp wrangler.example.toml wrangler.toml
+```
+
+В `wrangler.toml` укажите свой `MONITOR_URL`, `MONITOR_HOST`, `TIMEZONE` и `database_id`. Файл `wrangler.toml` добавлен в `.gitignore` и не попадёт в Git.
+
+### 3. Применение миграций D1
+
+```bash
+npx wrangler d1 migrations apply status-db --remote
+```
+
+### 4. Настройка секретов Worker
+
+```bash
+npx wrangler secret put TELEGRAM_BOT_TOKEN
+npx wrangler secret put ALLOWED_TELEGRAM_USER_ID
+openssl rand -hex 32 | npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
+```
+
+*(Сохраните сгенерированный `TELEGRAM_WEBHOOK_SECRET` в переменную окружения на время шага 6, чтобы передать его в `setWebhook`.)*
+
+### 5. Развёртывание Worker и Cron Triggers
+
+Cron Trigger `* * * * *` уже описан в `wrangler.toml` в секции `[triggers]` и активируется при деплое:
+
+```bash
+npx wrangler deploy
+```
+
+### 6. Настройка Telegram Webhook и регистрация команд
+
+Откройте созданного бота в Telegram и нажмите **Start** (`/start`), чтобы бот мог отправлять вам сообщения.
+
+Зарегистрируйте webhook:
+
+```bash
+curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "https://<ВАШ_WORKER>.workers.dev/telegram/webhook",
+    "secret_token": "<TELEGRAM_WEBHOOK_SECRET>",
+    "allowed_updates": ["message"]
+  }'
+```
+
+Зарегистрируйте меню команд:
+
+```bash
+curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setMyCommands" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "commands": [
+      {"command": "status", "description": "Текущее состояние инфраструктуры"},
+      {"command": "uptime", "description": "Доступность за 24ч, 7д, 30д, 365д"},
+      {"command": "history", "description": "Последние 10 подтверждённых сбоев"},
+      {"command": "help", "description": "Справка по командам и мониторингу"}
+    ]
+  }'
+```
+
+---
+
+## Обновление существующего приложения
+
+```bash
+npm install
+npm run typecheck
+npm test
+npx wrangler d1 export status-db --remote --output=backup.sql
+npx wrangler d1 migrations apply status-db --remote
+npx wrangler deploy
+```
+
+Действующие секреты (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `ALLOWED_TELEGRAM_USER_ID`) и накопленная история в D1 сохраняются.
+
+---
+
+## Запуск тестов
+
+```bash
+npm run typecheck
+npm test
+```
+
+Тесты используют реальный SQLite (`node:sqlite`) в памяти, транзакции `BEGIN IMMEDIATE / COMMIT` и все SQL-миграции из `migrations/`.
+
+---
+
+## Резервное копирование и восстановление D1
+
+Экспорт удалённой базы:
+
+```bash
+npx wrangler d1 export status-db --remote --output=backup.sql
+```
+
+Восстановление из дампа:
+
+```bash
+npx wrangler d1 execute status-db --remote --file=backup.sql
+```
+
+---
+
+## Диагностика типовых проблем
+
+- **Проверка состояния webhook**:
+  ```bash
+  curl "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/getWebhookInfo"
+  ```
+- **Ошибки `chat not found` при отправке**: пользователь ещё не нажал `/start` в чате с ботом.
+- **Ошибки `Temporary failure in name resolution` при `setWebhook`**: DNS нового поддомена `workers.dev` ещё не обновился на серверах Telegram; повторите запрос через несколько минут.
+- **Просмотр логов Worker в реальном времени**:
+  ```bash
+  npx wrangler tail
+  ```
+- **Проверка записей в D1**:
+  ```bash
+  npx wrangler d1 execute status-db --remote --command "SELECT * FROM monitor_state;"
+  ```
+
+---
+
+## Ограничения бесплатного тарифа Cloudflare
+
+- **Workers Free**: 100 000 запросов/сутки, 10 мс CPU на вызов, 50 подзапросов на вызов, до 3 Cron Triggers (минимум 1 раз в минуту).
+- **D1 Free**: 5 000 000 прочитанных строк/сутки, 100 000 записанных строк/сутки, 500 МБ на базу.
+- При 1 440 проверках в сутки сервис потребляет ~1.5% лимита запросов Worker, ~7.2% лимита записей D1 и < 0.4% лимита чтений D1 благодаря таблице почасовых агрегатов `hourly_stats`.
+
+---
+
+## Особенности доставки уведомлений
+
+- При сбое доставки (HTTP 5xx, сетевой таймаут, `HTTP 429 retry_after`) уведомление остаётся в `notification_queue` и повторяется с экспоненциальной задержкой до 30 минут.
+- Зависшие записи в статусе `sending` автоматически восстанавливаются после истечения `sending_expires_at` (30 секунд).
+- Telegram Bot API не гарантирует строгую однократную доставку при неопределённом сетевом результате (`network_uncertain`); приоритет отдаётся гарантированной доставке уведомления.
+- Постоянные ошибки клиента (`400`, `401`, `403`, `404`) помечаются `is_permanent_error = 1`, чтобы не блокировать очередь.
+
+---
+
+## Меры безопасности
+
+- Webhook принимает только `POST /telegram/webhook` с валидным `X-Telegram-Bot-Api-Secret-Token` (сравнение за постоянное время).
+- Любые другие HTTP-маршруты возвращают `404 Not Found` без раскрытия внутреннего состояния.
+- Доступ к командам разрешён только для `ALLOWED_TELEGRAM_USER_ID` в приватном чате (`chat.type === 'private'`).
+- Все секреты хранятся в **Cloudflare Workers Secrets** и отсутствуют в исходном коде и Git.
