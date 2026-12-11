@@ -130,20 +130,22 @@ export async function handleUptimeCommand(env: Env, now = Date.now()): Promise<s
   for (const w of windows) {
     const res = await calculateUptimeFromEngine(env.DB, w.label, w.ms, now, firstCheckAt);
     const pctText = res.uptimePct !== null ? `${res.uptimePct.toFixed(2)}%` : 'нет данных';
-    const completenessText = `${res.totalChecks}/${res.expectedChecks} (${res.completenessPct.toFixed(2)}%)`;
-    const downtimeText =
-      res.confirmedDowntimeMs > 0 ? `, простой: ${formatDuration(res.confirmedDowntimeMs)}` : '';
-    const periodNote =
-      res.isShortHistory && res.actualStartAt !== null
-        ? `\n   <i>факт. период с ${formatShortDateTime(res.actualStartAt, timeZone)}</i>`
-        : '';
-
-    lines.push(
-      `• <b>${w.label}</b>: ${pctText}\n   полнота: ${completenessText}${downtimeText}${periodNote}`,
-    );
+    const block: string[] = [
+      `<b>За ${w.label}</b>`,
+      `Доступность: ${pctText}`,
+      `Полнота наблюдений: ${res.completenessPct.toFixed(2)}%`,
+      `Проверки: ${res.totalChecks} из ${res.expectedChecks}`,
+    ];
+    if (res.confirmedDowntimeMs > 0) {
+      block.push(`Простой: ${formatDuration(res.confirmedDowntimeMs)}`);
+    }
+    if (res.isShortHistory && res.actualStartAt !== null) {
+      block.push(`<i>Факт. период с ${formatShortDateTime(res.actualStartAt, timeZone)}</i>`);
+    }
+    lines.push(block.join('\n'), '');
   }
 
-  return lines.join('\n');
+  return lines.join('\n').trimEnd();
 }
 
 export async function handleHistoryCommand(env: Env, now = Date.now()): Promise<string> {

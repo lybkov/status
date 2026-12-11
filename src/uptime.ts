@@ -271,7 +271,10 @@ export async function buildHourlyStatsUpdatesForMonitoring(
            sum_response_ms = sum_response_ms + excluded.sum_response_ms,
            available_ms = available_ms + excluded.available_ms,
            unavailable_ms = unavailable_ms + excluded.unavailable_ms,
-           engine_version = excluded.engine_version,
+           engine_version = CASE
+             WHEN hourly_stats.engine_version < excluded.engine_version THEN hourly_stats.engine_version
+             ELSE excluded.engine_version
+           END,
            revision = hourly_stats.revision + 1`,
       )
       .bind(
@@ -307,7 +310,10 @@ export async function buildHourlyStatsUpdatesForMonitoring(
                ON CONFLICT(hour_start) DO UPDATE SET
                  available_ms = available_ms + excluded.available_ms,
                  unavailable_ms = unavailable_ms + excluded.unavailable_ms,
-                 engine_version = excluded.engine_version,
+                 engine_version = CASE
+                   WHEN hourly_stats.engine_version < excluded.engine_version THEN hourly_stats.engine_version
+                   ELSE excluded.engine_version
+                 END,
                  revision = hourly_stats.revision + 1`,
             )
             .bind(
@@ -328,12 +334,14 @@ export async function buildHourlyStatsUpdatesForMonitoring(
 
 export async function recomputeHourlyStatsBatch(
   db: D1Database,
-  now: number,
+  nowOrFn: number | (() => number),
   batchSizeHours = 12,
   beforeWriteHook?: () => Promise<void>,
 ): Promise<BackfillResult> {
+  const getNow = typeof nowOrFn === 'function' ? nowOrFn : () => nowOrFn;
+  const startNow = getNow();
   const lockOwner = crypto.randomUUID();
-  const lockUntil = now + BACKFILL_LOCK_TTL_MS;
+  const lockUntil = startNow + BACKFILL_LOCK_TTL_MS;
 
   await db.prepare("INSERT OR IGNORE INTO monitor_state (id, status) VALUES (1, 'unknown')").run();
 
@@ -343,7 +351,7 @@ export async function recomputeHourlyStatsBatch(
        SET backfill_lock_owner = ?, backfill_lock_until = ?
        WHERE id = 1 AND (backfill_lock_until IS NULL OR backfill_lock_until < ?)`,
     )
-    .bind(lockOwner, lockUntil, now)
+    .bind(lockOwner, lockUntil, startNow)
     .run();
 
   if ((lockRes.meta.changes ?? 0) !== 1) {
@@ -371,9 +379,9 @@ export async function recomputeHourlyStatsBatch(
         .prepare(
           `UPDATE monitor_state
            SET uptime_engine_version = ?, backfill_completed_at = COALESCE(backfill_completed_at, ?)
-           WHERE id = 1 AND backfill_lock_owner = ?`,
+           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?`,
         )
-        .bind(UPTIME_ENGINE_VERSION, now, lockOwner)
+        .bind(UPTIME_ENGINE_VERSION, startNow, lockOwner, getNow())
         .run();
       return {
         processedHours: 0,
@@ -411,6 +419,7 @@ export async function recomputeHourlyStatsBatch(
     const checks = checksRes.results;
     const incidents = incidentsRes.results;
     const updateStmts: D1PreparedStatement[] = [];
+    const writeNow = getNow();
 
     for (const { hour_start: h, revision } of pendingHours) {
       const hEnd = h + HOUR_MS;
@@ -463,7 +472,7 @@ export async function recomputeHourlyStatsBatch(
             h,
             revision,
             lockOwner,
-            now,
+            writeNow,
             h,
             hEnd,
             maxCheckedAt,
@@ -486,13 +495,14 @@ export async function recomputeHourlyStatsBatch(
 
     const completed = Number(remaining?.cnt ?? 0) === 0;
     if (completed) {
+      const doneNow = getNow();
       await db
         .prepare(
           `UPDATE monitor_state
            SET uptime_engine_version = ?, backfill_completed_at = ?
-           WHERE id = 1 AND backfill_lock_owner = ?`,
+           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?`,
         )
-        .bind(UPTIME_ENGINE_VERSION, now, lockOwner)
+        .bind(UPTIME_ENGINE_VERSION, doneNow, lockOwner, doneNow)
         .run();
     }
 

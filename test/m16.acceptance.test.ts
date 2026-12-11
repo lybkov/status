@@ -204,18 +204,25 @@ describe('M1.6 Acceptance & Independent Verification Tests (F29-F32)', () => {
     let clock = h0 + 120_000;
     const nowFn = () => clock;
 
-    // Executor 1 starts backfill, then clock advances 60s (> 45s TTL) while computing,
-    // and Executor 2 acquires the expired lock!
+    // A04: Executor 1 starts backfill, then clock advances 60s (> 45s TTL) before writing (no other executor yet!)
     const exec1 = await recomputeHourlyStatsBatch(db, nowFn, 1, async () => {
       clock += 60_000; // lock expired!
-      const exec2 = await recomputeHourlyStatsBatch(db, () => clock, 1);
-      expect(exec2.skippedDueToLock).toBe(false);
-      expect(exec2.processedHours).toBe(1);
     });
 
-    // Executor 1's write MUST be rejected (staleRejectedHours === 1)
+    // Executor 1's write MUST be rejected due to expired lock_until (staleRejectedHours === 1)
     expect(exec1.staleRejectedHours).toBe(1);
     expect(exec1.processedHours).toBe(0);
+
+    const midRow = await db
+      .prepare('SELECT engine_version FROM hourly_stats WHERE hour_start = ?')
+      .bind(h0)
+      .first<{ engine_version: number }>();
+    expect(midRow?.engine_version).toBe(0);
+
+    // A05: New executor acquires expired lock and completes backfill
+    const exec2 = await recomputeHourlyStatsBatch(db, () => clock, 1);
+    expect(exec2.skippedDueToLock).toBe(false);
+    expect(exec2.processedHours).toBe(1);
 
     const row = await db
       .prepare('SELECT available_ms, engine_version FROM hourly_stats WHERE hour_start = ?')
@@ -223,6 +230,24 @@ describe('M1.6 Acceptance & Independent Verification Tests (F29-F32)', () => {
       .first<{ available_ms: number; engine_version: number }>();
     expect(row?.engine_version).toBe(1);
     expect(row?.available_ms).toBe(60_000);
+
+    // A07: Expired executor cannot clear another active owner's lock in finally
+    await db
+      .prepare('UPDATE hourly_stats SET engine_version = 0 WHERE hour_start = ?')
+      .bind(h0)
+      .run();
+    const exec3 = await recomputeHourlyStatsBatch(db, nowFn, 1, async () => {
+      clock += 60_000;
+      await db
+        .prepare("UPDATE monitor_state SET backfill_lock_owner = 'active-other-owner', backfill_lock_until = ? WHERE id = 1")
+        .bind(clock + 45_000)
+        .run();
+    });
+    expect(exec3.staleRejectedHours).toBe(1);
+    const lockAfter = await db
+      .prepare('SELECT backfill_lock_owner FROM monitor_state WHERE id = 1')
+      .first<{ backfill_lock_owner: string | null }>();
+    expect(lockAfter?.backfill_lock_owner).toBe('active-other-owner');
   });
 
   it('F31 (A19, A20): /uptime separates availability, time coverage, and check counts clearly', async () => {
