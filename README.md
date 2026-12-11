@@ -140,6 +140,7 @@ flowchart LR
 │   ├── d1.integration.test.ts       # Интеграционные тесты на локальном Cloudflare D1 (workerd)
 │   ├── m15.regression.test.ts       # Регрессионные тесты изоляции, конкурентности и границ
 │   ├── m16.acceptance.test.ts       # Приёмочные тесты M1.6, эталон и бенчмарк 365д
+│   ├── m16_1.verification.test.ts   # Верификация V01-V13, блокировок F30 и 365д (F32.2)
 │   ├── mockD1.ts                    # Транзакционный тестовый адаптер на node:sqlite
 │   ├── monitor.test.ts              # Модульные и интеграционные тесты
 │   ├── regression.test.ts           # Регрессионные тесты F16
@@ -254,6 +255,7 @@ npx wrangler deploy
 ```bash
 npm run typecheck
 npm test
+npx vitest run test/m16_1.verification.test.ts -t "F32.2"
 ```
 
 Набор тестов включает:
