@@ -2,6 +2,7 @@ import { runMonitoringCycle } from './monitor';
 import { processNotificationQueue } from './notifications';
 import { handleTelegramWebhook, retryPendingTelegramReplies } from './telegram';
 import type { Env } from './types';
+import { isBackfillPending, recomputeHourlyStatsBatch } from './uptime';
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
@@ -18,6 +19,9 @@ export default {
         await runMonitoringCycle(env, Date.now, fetch, controller.scheduledTime);
         await processNotificationQueue(env, Date.now, fetch);
         await retryPendingTelegramReplies(env, Date.now, fetch);
+        if (await isBackfillPending(env.DB)) {
+          await recomputeHourlyStatsBatch(env.DB, Date.now(), 24);
+        }
       })(),
     );
   },

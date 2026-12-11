@@ -105,14 +105,14 @@ describe('F16 Regression Tests T01-T17', () => {
     const hourMs = 3_600_000;
     const firstCheckAt = now - hourMs;
 
-    // 60-minute period: 30 available checks, 10 unavailable checks (inside 30-min incident), 20 missed (unknown)
+    // 60-minute period: 30 min available (0..30), 10 min unavailable (30..40), 20 min unknown (40..60)
     for (let i = 0; i < 30; i++) {
       await db
         .prepare('INSERT INTO checks (checked_at, ok, status_code, response_time_ms) VALUES (?, 1, 200, 100)')
         .bind(firstCheckAt + i * 60_000)
         .run();
     }
-    for (let i = 30; i < 40; i++) {
+    for (let i = 30; i <= 40; i++) {
       await db
         .prepare('INSERT INTO checks (checked_at, ok, status_code, response_time_ms) VALUES (?, 0, 502, 100)')
         .bind(firstCheckAt + i * 60_000)
@@ -141,8 +141,8 @@ describe('F16 Regression Tests T01-T17', () => {
     const now2 = Date.UTC(2026, 11, 11, 16, 15, 0);
     const windowStart = now2 - 3_600_000;
     const firstCheckAt = windowStart - 30 * 60_000;
-    // 50 checks inside window (10..59), 10 checks inside incident (0..9) + 10 outside (before windowStart)
-    for (let i = -10; i < 60; i++) {
+    // 50 min available inside window (10..60), 10 min unavailable inside incident (0..10) + 10 outside (before windowStart)
+    for (let i = -10; i <= 60; i++) {
       const ts = windowStart + i * 60_000;
       const ok = i < 10 ? 0 : 1;
       await db

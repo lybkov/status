@@ -1,11 +1,15 @@
 import { escapeHtml, formatDateTime, formatDuration, formatShortDateTime } from './time';
 import type { Env, Incident, MonitorState } from './types';
+import {
+  calculateUptimeFromEngine,
+  DAY_MS,
+  isBackfillPending,
+  MINUTE_MS,
+  recomputeHourlyStatsBatch,
+  type UptimeWindowResult,
+} from './uptime';
 
-const MINUTE_MS = 60_000;
-const HOUR_MS = 3_600_000;
-const DAY_MS = 86_400_000;
 const STALE_CHECK_MS = 3 * MINUTE_MS;
-const MISSED_CHECK_GAP_MS = 90_000;
 
 function formatStatusLabel(state: MonitorState, now: number): string {
   if (!state.last_check_at || state.status === 'unknown') {
@@ -75,199 +79,16 @@ export async function handleStatusCommand(env: Env, now = Date.now()): Promise<s
   return lines.join('\n');
 }
 
-export interface UptimeWindowResult {
-  label: string;
-  uptimePct: number | null;
-  totalChecks: number;
-  expectedChecks: number;
-  completenessPct: number;
-  confirmedDowntimeMs: number;
-  actualStartAt: number | null;
-  isShortHistory: boolean;
-}
+export type { UptimeWindowResult };
 
-interface CheckPoint {
-  checked_at: number;
-  ok: number;
-}
-
-interface IncidentRange {
-  start: number;
-  end: number;
-  isOpen: boolean;
-}
-
-function isInsideIncident(ts: number, incidents: IncidentRange[]): boolean {
-  for (const inc of incidents) {
-    if (ts >= inc.start && (inc.isOpen ? ts <= inc.end : ts < inc.end)) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function measureChecksRangeDurations(
-  db: D1Database,
-  rangeStart: number,
-  rangeEnd: number,
-  incidents: IncidentRange[],
-): Promise<{ availableMs: number; unavailableMs: number; count: number }> {
-  if (rangeEnd <= rangeStart) {
-    const row = await db
-      .prepare('SELECT COUNT(*) AS cnt FROM checks WHERE checked_at >= ? AND checked_at <= ?')
-      .bind(rangeStart, rangeEnd)
-      .first<{ cnt: number }>();
-    return { availableMs: 0, unavailableMs: 0, count: Number(row?.cnt ?? 0) };
-  }
-
-  const { results } = await db
-    .prepare(
-      `SELECT checked_at, ok FROM checks
-       WHERE checked_at >= ? AND checked_at <= ?
-       ORDER BY checked_at ASC`,
-    )
-    .bind(rangeStart - MISSED_CHECK_GAP_MS, rangeEnd)
-    .all<CheckPoint>();
-
-  let count = 0;
-  let availableMs = 0;
-  let unavailableMs = 0;
-
-  for (let i = 0; i < results.length; i++) {
-    const cur = results[i]!;
-    if (cur.checked_at >= rangeStart && cur.checked_at <= rangeEnd) {
-      count++;
-    }
-
-    const next = results[i + 1];
-    const hasConsecutiveNext = next !== undefined && next.checked_at - cur.checked_at <= MISSED_CHECK_GAP_MS;
-    const rawEnd = hasConsecutiveNext ? next.checked_at : cur.checked_at + MINUTE_MS;
-
-    const segStart = Math.max(rangeStart, cur.checked_at);
-    const segEnd = Math.min(rangeEnd, rawEnd);
-    if (segEnd <= segStart) continue;
-
-    const dur = segEnd - segStart;
-    const isUnavail =
-      incidents.length > 0 ? isInsideIncident(cur.checked_at, incidents) : cur.ok === 0;
-
-    if (isUnavail) {
-      unavailableMs += dur;
-    } else {
-      availableMs += dur;
-    }
-  }
-
-  return { availableMs, unavailableMs, count };
-}
-
-export async function calculateUptimeWindow(
+export function calculateUptimeWindow(
   db: D1Database,
   label: string,
   windowMs: number,
   now: number,
   firstCheckAt: number | null,
 ): Promise<UptimeWindowResult> {
-  if (firstCheckAt === null) {
-    return {
-      label,
-      uptimePct: null,
-      totalChecks: 0,
-      expectedChecks: 0,
-      completenessPct: 0,
-      confirmedDowntimeMs: 0,
-      actualStartAt: null,
-      isShortHistory: true,
-    };
-  }
-
-  const windowStart = now - windowMs;
-  const isShortHistory = firstCheckAt > windowStart;
-  const obsStart = Math.max(windowStart, firstCheckAt);
-  const obsSpanMs = Math.max(0, now - obsStart);
-
-  const { results: overlappingIncidents } = await db
-    .prepare(
-      `SELECT started_at, recovered_at FROM incidents
-       WHERE started_at <= ? AND (recovered_at IS NULL OR recovered_at >= ?)`,
-    )
-    .bind(now, obsStart)
-    .all<{ started_at: number; recovered_at: number | null }>();
-
-  const incidents: IncidentRange[] = overlappingIncidents.map((inc) => ({
-    start: Math.max(obsStart, inc.started_at),
-    end: Math.min(now, inc.recovered_at ?? now),
-    isOpen: inc.recovered_at === null,
-  }));
-
-  const firstFullHour = Math.ceil(obsStart / HOUR_MS) * HOUR_MS;
-  const lastFullHour = Math.floor(now / HOUR_MS) * HOUR_MS;
-
-  let availableMs = 0;
-  let unavailableMs = 0;
-  let totalChecks = 0;
-
-  if (firstFullHour >= lastFullHour) {
-    const res = await measureChecksRangeDurations(db, obsStart, now, incidents);
-    availableMs = res.availableMs;
-    unavailableMs = res.unavailableMs;
-    totalChecks = res.count;
-  } else {
-    const [leftRes, midRow, rightRes] = await Promise.all([
-      measureChecksRangeDurations(db, obsStart, firstFullHour, incidents),
-      db
-        .prepare(
-          `SELECT
-             COALESCE(SUM(total_checks), 0) AS total_checks,
-             COALESCE(SUM(CASE WHEN available_ms + unavailable_ms > 0 THEN available_ms ELSE ok_checks * 60000 END), 0) AS avail_ms,
-             COALESCE(SUM(CASE WHEN available_ms + unavailable_ms > 0 THEN unavailable_ms ELSE failed_checks * 60000 END), 0) AS unavail_ms
-           FROM hourly_stats
-           WHERE hour_start >= ? AND hour_start < ?`,
-        )
-        .bind(firstFullHour, lastFullHour)
-        .first<{ total_checks: number; avail_ms: number; unavail_ms: number }>(),
-      measureChecksRangeDurations(db, lastFullHour, now, incidents),
-    ]);
-
-    availableMs = leftRes.availableMs + Number(midRow?.avail_ms ?? 0) + rightRes.availableMs;
-    unavailableMs = leftRes.unavailableMs + Number(midRow?.unavail_ms ?? 0) + rightRes.unavailableMs;
-    totalChecks = leftRes.count + Number(midRow?.total_checks ?? 0) + rightRes.count;
-  }
-
-  const expectedFromSpan =
-    obsSpanMs < MINUTE_MS ? Math.max(1, totalChecks) : Math.round(obsSpanMs / MINUTE_MS);
-  const expectedChecks = Math.max(totalChecks, expectedFromSpan);
-
-  if (totalChecks === 0) {
-    return {
-      label,
-      uptimePct: null,
-      totalChecks: 0,
-      expectedChecks,
-      completenessPct: 0,
-      confirmedDowntimeMs: 0,
-      actualStartAt: obsStart,
-      isShortHistory,
-    };
-  }
-
-  const knownMs = availableMs + unavailableMs;
-  const uptimePct = knownMs > 0 ? Math.min(100, (availableMs / knownMs) * 100) : null;
-  const completenessPct =
-    obsSpanMs > 0 && knownMs > 0
-      ? Math.min(100, (knownMs / obsSpanMs) * 100)
-      : Math.min(100, (totalChecks / expectedChecks) * 100);
-
-  return {
-    label,
-    uptimePct,
-    totalChecks,
-    expectedChecks,
-    completenessPct,
-    confirmedDowntimeMs: unavailableMs,
-    actualStartAt: obsStart,
-    isShortHistory,
-  };
+  return calculateUptimeFromEngine(db, label, windowMs, now, firstCheckAt);
 }
 
 export async function handleUptimeCommand(env: Env, now = Date.now()): Promise<string> {
@@ -285,6 +106,17 @@ export async function handleUptimeCommand(env: Env, now = Date.now()): Promise<s
     ].join('\n');
   }
 
+  if (await isBackfillPending(env.DB)) {
+    const res = await recomputeHourlyStatsBatch(env.DB, now, 24);
+    if (!res.completed) {
+      return [
+        '📈 <b>Доступность инфраструктуры</b>',
+        '',
+        '⏳ Выполняется пересчёт исторических агрегатов Uptime. Повторите запрос через несколько секунд.',
+      ].join('\n');
+    }
+  }
+
   const windows = [
     { label: '24 часа', ms: DAY_MS },
     { label: '7 дней', ms: 7 * DAY_MS },
@@ -299,7 +131,7 @@ export async function handleUptimeCommand(env: Env, now = Date.now()): Promise<s
   ];
 
   for (const w of windows) {
-    const res = await calculateUptimeWindow(env.DB, w.label, w.ms, now, firstCheckAt);
+    const res = await calculateUptimeFromEngine(env.DB, w.label, w.ms, now, firstCheckAt);
     const pctText = res.uptimePct !== null ? `${res.uptimePct.toFixed(2)}%` : 'нет данных';
     const completenessText = `${res.totalChecks}/${res.expectedChecks} (${res.completenessPct.toFixed(2)}%)`;
     const downtimeText =

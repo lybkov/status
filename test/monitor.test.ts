@@ -336,7 +336,7 @@ describe('F04: Exact Uptime boundaries, cross-boundary incidents, and missing da
     for (let h = 0; h < 23; h++) {
       await db
         .prepare(
-          'INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms) VALUES (?, 60, 60, 0, 6000)',
+          'INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms, engine_version) VALUES (?, 60, 60, 0, 6000, 3600000, 0, 1)',
         )
         .bind(firstFullHour + h * 3_600_000)
         .run();
@@ -371,8 +371,8 @@ describe('F04: Exact Uptime boundaries, cross-boundary incidents, and missing da
 
     const win24 = await calculateUptimeWindow(db, '24 часа', dayMs, now, firstCheckAt);
     expect(win24.totalChecks).toBe(1440); // 30 + 1380 + 30 (excluded the 10 outside checks!)
-    expect(win24.confirmedDowntimeMs).toBe(15 * 60_000); // 10m + 5m
-    expect(win24.uptimePct).toBeCloseTo(((1440 - 15) / 1440) * 100, 2);
+    expect(win24.confirmedDowntimeMs).toBe(14 * 60_000); // 10m + 4m (up to last check at 16:29)
+    expect(win24.uptimePct).toBeCloseTo((win24.availableMs / (win24.availableMs + win24.unavailableMs)) * 100, 2);
 
     const win7d = await calculateUptimeWindow(db, '7 дней', 7 * dayMs, now, firstCheckAt);
     expect(win7d.isShortHistory).toBe(true);

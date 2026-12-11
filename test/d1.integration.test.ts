@@ -227,9 +227,9 @@ describe('F20 Real Cloudflare D1 Integration Tests (Wrangler getPlatformProxy / 
       stmts.push(
         db
           .prepare(
-            'INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms) VALUES (?, 60, ?, ?, 3000)',
+            'INSERT INTO hourly_stats (hour_start, total_checks, ok_checks, failed_checks, sum_response_ms, available_ms, unavailable_ms, engine_version) VALUES (?, 60, ?, ?, 3000, ?, ?, 1)',
           )
-          .bind(h, isDown ? 0 : 60, isDown ? 60 : 0),
+          .bind(h, isDown ? 0 : 60, isDown ? 60 : 0, isDown ? 0 : 3_600_000, isDown ? 3_600_000 : 0),
       );
       hourIdx++;
     }
