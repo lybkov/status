@@ -4,6 +4,8 @@ export const DAY_MS = 86_400_000;
 export const MISSED_CHECK_GAP_MS = 90_000;
 export const UPTIME_ENGINE_VERSION = 1;
 const BACKFILL_LOCK_TTL_MS = 45_000;
+// SQLite evaluates 'now' when the statement executes, including queued batches.
+const DATABASE_NOW_MS = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
 
 export interface CheckRecord {
   checked_at: number;
@@ -341,17 +343,16 @@ export async function recomputeHourlyStatsBatch(
   const getNow = typeof nowOrFn === 'function' ? nowOrFn : () => nowOrFn;
   const startNow = getNow();
   const lockOwner = crypto.randomUUID();
-  const lockUntil = startNow + BACKFILL_LOCK_TTL_MS;
 
   await db.prepare("INSERT OR IGNORE INTO monitor_state (id, status) VALUES (1, 'unknown')").run();
 
   const lockRes = await db
     .prepare(
       `UPDATE monitor_state
-       SET backfill_lock_owner = ?, backfill_lock_until = ?
-       WHERE id = 1 AND (backfill_lock_until IS NULL OR backfill_lock_until < ?)`,
+       SET backfill_lock_owner = ?, backfill_lock_until = ${DATABASE_NOW_MS} + ?
+       WHERE id = 1 AND (backfill_lock_until IS NULL OR backfill_lock_until <= ${DATABASE_NOW_MS})`,
     )
-    .bind(lockOwner, lockUntil, startNow)
+    .bind(lockOwner, BACKFILL_LOCK_TTL_MS)
     .run();
 
   if ((lockRes.meta.changes ?? 0) !== 1) {
@@ -366,9 +367,9 @@ export async function recomputeHourlyStatsBatch(
   try {
     const { results: pendingHours } = await db
       .prepare(
-        `SELECT hour_start, revision FROM hourly_stats
+        `SELECT hour_start, revision FROM hourly_stats INDEXED BY idx_hourly_stats_engine_version
          WHERE engine_version < ?
-         ORDER BY hour_start ASC
+         ORDER BY engine_version ASC, hour_start ASC
          LIMIT ?`,
       )
       .bind(UPTIME_ENGINE_VERSION, batchSizeHours)
@@ -379,9 +380,9 @@ export async function recomputeHourlyStatsBatch(
         .prepare(
           `UPDATE monitor_state
            SET uptime_engine_version = ?, backfill_completed_at = COALESCE(backfill_completed_at, ?)
-           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?`,
+           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until > ${DATABASE_NOW_MS}`,
         )
-        .bind(UPTIME_ENGINE_VERSION, startNow, lockOwner, getNow())
+        .bind(UPTIME_ENGINE_VERSION, startNow, lockOwner)
         .run();
       return {
         processedHours: 0,
@@ -391,8 +392,8 @@ export async function recomputeHourlyStatsBatch(
       };
     }
 
-    const minHour = pendingHours[0]!.hour_start;
-    const maxHour = pendingHours[pendingHours.length - 1]!.hour_start + HOUR_MS;
+    const minHour = Math.min(...pendingHours.map(h => h.hour_start));
+    const maxHour = Math.max(...pendingHours.map(h => h.hour_start)) + HOUR_MS;
 
     const [checksRes, incidentsRes] = await Promise.all([
       db
@@ -419,7 +420,6 @@ export async function recomputeHourlyStatsBatch(
     const checks = checksRes.results;
     const incidents = incidentsRes.results;
     const updateStmts: D1PreparedStatement[] = [];
-    const writeNow = getNow();
 
     for (const { hour_start: h, revision } of pendingHours) {
       const hEnd = h + HOUR_MS;
@@ -455,7 +455,7 @@ export async function recomputeHourlyStatsBatch(
                  revision = revision + 1
              WHERE hour_start = ?
                AND revision = ?
-               AND EXISTS (SELECT 1 FROM monitor_state WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?)
+               AND EXISTS (SELECT 1 FROM monitor_state WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until > ${DATABASE_NOW_MS})
                AND NOT EXISTS (
                  SELECT 1 FROM checks
                  WHERE checked_at >= ? AND checked_at < ? AND checked_at > ?
@@ -472,7 +472,6 @@ export async function recomputeHourlyStatsBatch(
             h,
             revision,
             lockOwner,
-            writeNow,
             h,
             hEnd,
             maxCheckedAt,
@@ -489,20 +488,20 @@ export async function recomputeHourlyStatsBatch(
     }
 
     const remaining = await db
-      .prepare('SELECT COUNT(*) AS cnt FROM hourly_stats WHERE engine_version < ?')
+      .prepare('SELECT EXISTS(SELECT 1 FROM hourly_stats WHERE engine_version < ?) AS pending')
       .bind(UPTIME_ENGINE_VERSION)
-      .first<{ cnt: number }>();
+      .first<{ pending: number }>();
 
-    const completed = Number(remaining?.cnt ?? 0) === 0;
+    const completed = Number(remaining?.pending ?? 0) === 0;
     if (completed) {
       const doneNow = getNow();
       await db
         .prepare(
           `UPDATE monitor_state
            SET uptime_engine_version = ?, backfill_completed_at = ?
-           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until >= ?`,
+           WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until > ${DATABASE_NOW_MS}`,
         )
-        .bind(UPTIME_ENGINE_VERSION, doneNow, lockOwner, doneNow)
+        .bind(UPTIME_ENGINE_VERSION, doneNow, lockOwner)
         .run();
     }
 
@@ -515,7 +514,8 @@ export async function recomputeHourlyStatsBatch(
   } finally {
     await db
       .prepare(
-        'UPDATE monitor_state SET backfill_lock_owner = NULL, backfill_lock_until = NULL WHERE id = 1 AND backfill_lock_owner = ?',
+        `UPDATE monitor_state SET backfill_lock_owner = NULL, backfill_lock_until = NULL
+         WHERE id = 1 AND backfill_lock_owner = ? AND backfill_lock_until > ${DATABASE_NOW_MS}`,
       )
       .bind(lockOwner)
       .run();
@@ -524,10 +524,10 @@ export async function recomputeHourlyStatsBatch(
 
 export async function isBackfillPending(db: D1Database): Promise<boolean> {
   const row = await db
-    .prepare('SELECT COUNT(*) AS cnt FROM hourly_stats WHERE engine_version < ?')
+    .prepare('SELECT EXISTS(SELECT 1 FROM hourly_stats WHERE engine_version < ?) AS pending')
     .bind(UPTIME_ENGINE_VERSION)
-    .first<{ cnt: number }>();
-  return Number(row?.cnt ?? 0) > 0;
+    .first<{ pending: number }>();
+  return Number(row?.pending ?? 0) > 0;
 }
 
 async function computeBoundaryChecksDurations(

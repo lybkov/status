@@ -352,7 +352,7 @@ describe('M1.6.1 Final Acceptance Verification (F32.1, F30, F32.2)', () => {
     }
   });
 
-  it('F30: all 6 lock-expiration and concurrent-executor scenarios', async () => {
+  it('F30 legacy regression: expired lease rejection and fresh recovery', async () => {
     const h0 = Date.UTC(2026, 11, 11, 14, 0, 0);
     await db
       .prepare('INSERT INTO checks (checked_at, ok, status_code, response_time_ms) VALUES (?, 1, 200, 50), (?, 1, 200, 50)')
@@ -369,6 +369,7 @@ describe('M1.6.1 Final Acceptance Verification (F32.1, F30, F32.2)', () => {
     // Scenarios 1 & 2: lock expires during compute / before SQL execution -> write rejected
     const stale = await recomputeHourlyStatsBatch(db, () => clock, 1, async () => {
       clock += 60_000;
+      await db.prepare('UPDATE monitor_state SET backfill_lock_until = 0 WHERE id = 1').run();
     });
     expect(stale.staleRejectedHours).toBe(1);
     expect(stale.processedHours).toBe(0);

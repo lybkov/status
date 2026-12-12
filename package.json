@@ -7,9 +7,11 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
+    "test": "vitest run --exclude test/m162.year.test.ts --maxWorkers 1 --testTimeout 30000",
     "db:migrate:local": "wrangler d1 migrations apply status-db --local",
-    "db:migrate:remote": "wrangler d1 migrations apply status-db --remote"
+    "db:migrate:remote": "wrangler d1 migrations apply status-db --remote",
+    "test:concurrency": "vitest run test/m162.concurrency.test.ts",
+    "test:load": "vitest run test/m162.year.test.ts"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260405.0",

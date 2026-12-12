@@ -206,7 +206,8 @@ describe('M1.6 Acceptance & Independent Verification Tests (F29-F32)', () => {
 
     // A04: Executor 1 starts backfill, then clock advances 60s (> 45s TTL) before writing (no other executor yet!)
     const exec1 = await recomputeHourlyStatsBatch(db, nowFn, 1, async () => {
-      clock += 60_000; // lock expired!
+      clock += 60_000;
+      await db.prepare('UPDATE monitor_state SET backfill_lock_until = 0 WHERE id = 1').run();
     });
 
     // Executor 1's write MUST be rejected due to expired lock_until (staleRejectedHours === 1)
